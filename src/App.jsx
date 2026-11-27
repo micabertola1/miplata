@@ -1699,12 +1699,13 @@ function MainApp({ user, onLogout }) {
         }
       : { scope: 'personal' };
     // Deduplicate: skip rows that match an existing tx by date+monto+type
+    // (las filas que el usuario confirmó como "es otro" vienen con dupOk)
     const existingKeys = new Set(
-      tx.map((t) => `${t.date}|${t.amt}|${t.type}`)
+      (isGroup ? groupTx[dest] || [] : tx).map((t) => `${t.date}|${t.amt}|${t.type}`)
     );
-    const fresh = rows.filter(
-      (r) => !existingKeys.has(`${r.date}|${r.amt}|${r.type}`)
-    );
+    const fresh = rows
+      .filter((r) => r.dupOk || !existingKeys.has(`${r.date}|${r.amt}|${r.type}`))
+      .map(({ dupOk, ...r }) => r);
     const skipped = rows.length - fresh.length;
     const stamp = new Date().toISOString();
     let batch = writeBatch(db);
@@ -3035,6 +3036,7 @@ function MainApp({ user, onLogout }) {
           customCats={mergedCustomCats}
           userName={user.displayName || user.email}
           initial={importInit}
+          existingTx={[...tx, ...allGroupTx]}
           onClose={() => {
             setShowImport(false);
             setImportInit(null);
@@ -3636,7 +3638,7 @@ function CategoryManager({ mob, customCats, onSave, onClose, scopeLabel }) {
 }
 
 /* ── IMPORT MODAL ── */
-function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName, initial }) {
+function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName, initial, existingTx = [] }) {
   const [parsed, setParsed] = useState(null);
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
@@ -3660,12 +3662,33 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
   };
   const memberFor = (r) => (whoMode === 'auto' ? matchMember(r.member) || userName : whoMode);
 
+  // ¿Ya está cargado? Mismo tipo y monto, con fecha a 3 días o menos, en el
+  // espacio al que se importa. Esas filas vienen destildadas con un aviso.
+  const findDup = (r, d) => {
+    const pool = existingTx.filter((t) => (d === 'personal' ? !t.groupId : t.groupId === d));
+    const ms = (x) => Date.parse(String(x).slice(0, 10));
+    return pool.find(
+      (t) => t.type === r.type && Math.abs((t.amt || 0) - (r.amt || 0)) < 0.01 && (t.cur || 'ARS') === (r.cur || 'ARS') &&
+        Math.abs(ms(t.date) - ms(r.date)) <= 3 * 86400000
+    ) || null;
+  };
+  const withDups = (list, d) =>
+    list.map((r) => {
+      const m = findDup(r, d);
+      const was = !!r._dup;
+      return { ...r, _dup: m, _include: m && !was ? false : !m && was ? true : r._include };
+    });
   const loadParsed = (res) => {
     setParsed(res);
     setRows(
-      (res.valid || []).map((t, i) => ({ ...t, _id: i, _include: true }))
+      withDups((res.valid || []).map((t, i) => ({ ...t, _id: i, _include: true })), dest)
     );
   };
+  // Si cambia el espacio de destino, se vuelven a buscar los repetidos
+  useEffect(() => {
+    setRows((rs) => withDups(rs, dest));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dest]);
   const updateRow = (id, patch) =>
     setRows((rs) => rs.map((r) => (r._id === id ? { ...r, ...patch } : r)));
   // Movimientos leídos de una foto desde el bot: llegan ya armados
@@ -3773,8 +3796,8 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
     setBusy(true);
     try {
       const result = await onImport(
-        includedRows.map(({ _id, _include, ...t }) =>
-          destGroup ? { ...t, member: memberFor(t) } : t
+        includedRows.map(({ _id, _include, _dup, ...t }) =>
+          ({ ...(destGroup ? { ...t, member: memberFor(t) } : t), ...(_dup ? { dupOk: true } : {}) })
         ),
         dest
       );
@@ -4002,7 +4025,7 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                           gap: 5,
                           padding: '8px',
                           borderBottom: `1px solid ${P.bd}`,
-                          opacity: t._include ? 1 : 0.4,
+                          opacity: t._include || t._dup ? 1 : 0.4,
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -4073,6 +4096,18 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                             style={{ background: P.c2, border: `1px solid ${P.bd}`, borderRadius: 6, color: P.tx, fontSize: 12, padding: '4px 6px', flex: 1, minWidth: 0 }}
                           />
                         </div>
+                        {t._dup && (
+                          <div style={{ fontSize: 11, color: P.am, background: P.am + '14', borderRadius: 8, padding: '6px 8px', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span style={{ flex: 1, minWidth: 160 }}>
+                              ⚠️ ¿Ya está cargado? Tenés <b>{t._dup.desc || t._dup.cat}</b> por {fmt(t._dup.amt, t._dup.cur)} el {String(t._dup.date).slice(0, 10).split('-').reverse().slice(0, 2).join('/')}.
+                            </span>
+                            {!t._include && (
+                              <span onClick={() => updateRow(t._id, { _include: true })} style={{ fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}>
+                                Es otro, importarlo
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -4347,7 +4382,31 @@ function parsePhotoList(raw, categories) {
       imported: true,
     });
   });
-  return { valid, invalid };
+  // Los rendimientos diarios (Mercado Pago, cuentas remuneradas) se juntan en
+  // una sola fila por moneda: total del período, con la fecha del último día
+  const isYield = (r) => r.type === 'ingreso' && (r.sub === 'Rendimientos' || /rendimiento|inter[eé]s/i.test(r.desc));
+  const grouped = [];
+  const yields = {};
+  valid.forEach((r) => {
+    if (!isYield(r)) return grouped.push(r);
+    const g = yields[r.cur];
+    if (!g) {
+      yields[r.cur] = { ...r, _dates: [r.date] };
+      grouped.push(yields[r.cur]);
+    } else {
+      g.amt = Math.round((g.amt + r.amt) * 100) / 100;
+      g._dates.push(r.date);
+      if (r.date > g.date) g.date = r.date;
+    }
+  });
+  grouped.forEach((r) => {
+    if (!r._dates) return;
+    const ds = [...new Set(r._dates)].sort();
+    const dd = (d) => d.slice(8, 10) + '/' + d.slice(5, 7);
+    if (r._dates.length > 1) r.desc = ds.length > 1 ? `Rendimientos del ${dd(ds[0])} al ${dd(ds[ds.length - 1])}` : `Rendimientos (${r._dates.length})`;
+    delete r._dates;
+  });
+  return { valid: grouped, invalid };
 }
 
 function BotModal({ mob, cur, customCats, clients = [], onClose, onResult, onList }) {

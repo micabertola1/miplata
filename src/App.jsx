@@ -154,6 +154,60 @@ function getCats(type, customCats) {
 const TRIP_CAT = 'Viajes';
 const isTripTx = (t) => !!t.trip || t.cat === TRIP_CAT;
 
+// Mes siguiente en formato AAAA-MM
+const nextMk = (k) => {
+  let [y, m] = k.split('-').map(Number);
+  m += 1;
+  if (m > 12) {
+    m = 1;
+    y += 1;
+  }
+  return `${y}-${String(m).padStart(2, '0')}`;
+};
+// Suscripciones: se cobran solas, no se controlan como servicios a pagar
+const isSuscTx = (t) => {
+  const s = (v) => (v || '').toLowerCase();
+  return t.susc === true || s(t.cat).includes('suscripci') || s(t.sub).includes('suscripci');
+};
+// Vencimientos de servicios (gastos recurrentes mensuales, sin suscripciones):
+// por cada serie, el día de vencimiento, si ya se pagó este mes y qué meses
+// quedaron sin pagar desde que se cargó por primera vez. Un mes cuenta como
+// impago si no tiene una instancia tildada (no pendiente) y no se marcó como
+// "no correspondía" (skipMonths). El mes actual recién cuenta cuando venció.
+// Hasta noviembre 2026 está todo pagado (confirmado), así que los impagos se
+// cuentan recién desde DUES_FROM.
+const DUES_FROM = '2026-12';
+function serviceDues(txs, today = td()) {
+  const todayKey = mk(today);
+  const todayDay = Number(today.slice(8, 10));
+  const series = {};
+  txs.forEach((t) => {
+    if (t.type === 'gasto' && t.recurring && t.serieId) (series[t.serieId] = series[t.serieId] || []).push(t);
+  });
+  const out = [];
+  Object.values(series).forEach((list) => {
+    const tpl = list.reduce((a, b) => (String(b.date) > String(a.date) ? b : a));
+    if (tpl.paused || isSuscTx(tpl) || (tpl.freq && tpl.freq !== 'mensual')) return;
+    const paidM = new Set(list.filter((t) => !t.pending).map((t) => mk(t.date)));
+    const skip = new Set(list.flatMap((t) => t.skipMonths || []));
+    const due = Number(tpl.dueDay) || Number(String(tpl.date).slice(8, 10)) || 1;
+    const unpaid = [];
+    let k = list.map((t) => mk(t.date)).sort()[0];
+    for (let i = 0; k <= todayKey && i < 36; i++, k = nextMk(k)) {
+      if (k < DUES_FROM || paidM.has(k) || skip.has(k)) continue;
+      if (k === todayKey && due >= todayDay) continue;
+      unpaid.push(k);
+    }
+    out.push({ tpl, due, unpaid, paidNow: paidM.has(todayKey) || skip.has(todayKey) });
+  });
+  return out;
+}
+// "Sep" o "Sep 2025" si no es del año en curso
+const mkLabel = (k, today = td()) => {
+  const [y, m] = k.split('-');
+  return MO[Number(m) - 1] + (y !== today.slice(0, 4) ? ` ${y}` : '');
+};
+
 const MO = [
   'Ene',
   'Feb',
@@ -1446,9 +1500,10 @@ function MainApp({ user, onLogout }) {
   // Registrar la instancia de un pago recurrente en el mes visto.
   // Si ya existe una instancia de este mes (quedó pendiente al destildar),
   // solo la reactivamos en vez de crear un duplicado.
-  const registerRecurring = async (template) => {
+  // mKey permite pagar un mes anterior que quedó impago (Vencimientos)
+  const registerRecurring = async (template, mKey = month) => {
     const existing = activeTx.find(
-      (t) => t.serieId === template.serieId && mk(t.date) === month
+      (t) => t.serieId === template.serieId && mk(t.date) === mKey
     );
     if (existing) {
       try {
@@ -1460,9 +1515,20 @@ function MainApp({ user, onLogout }) {
       return;
     }
     const day = String(template.date || '').slice(8, 10) || '01';
-    const newDate = `${month}-${day}`;
-    const { id, createdAt, imported, ...rest } = template;
+    const newDate = `${mKey}-${day}`;
+    const { id, createdAt, imported, skipMonths, ...rest } = template;
     await addTx({ ...rest, date: newDate, pending: false });
+  };
+
+  // Marcar un mes de un servicio como "no correspondía pagarlo" para que no
+  // figure como impago (se guarda en la última instancia de la serie)
+  const skipServiceMonth = async (template, mKey) => {
+    try {
+      await updateDoc(txRefFor(template), { skipMonths: arrayUnion(mKey) });
+    } catch (e) {
+      console.error('skipServiceMonth error:', e);
+      notify('No pudimos guardar el cambio. Probá de nuevo.', 'error');
+    }
   };
 
   // Quitar una serie recurrente: pone recurring=false en todas las txs de esa serieId
@@ -2584,6 +2650,7 @@ function MainApp({ user, onLogout }) {
               activeTx={activeTx}
               month={month}
               onRegister={registerRecurring}
+              onSkipService={skipServiceMonth}
               onUnregister={unregisterRecurring}
               onRemoveSerie={removeRecurringSerie}
               onPauseSerie={pauseRecurringSerie}
@@ -4945,8 +5012,11 @@ function MesTab({
   const suscripciones = recListAll.filter((t) => isSusc(t));
   const doneThisMonth = (serieId) =>
     activeTx.some((t) => t.serieId === serieId && mk(t.date) === month && !t.pending);
+  // Meses anteriores al visto que quedaron sin pagar (se pagan desde el Dashboard)
+  const unpaidBySerie = {};
+  serviceDues(activeTx).forEach((d) => (unpaidBySerie[d.tpl.serieId] = d.unpaid.filter((k) => k < month)));
 
-  const ingresos = activeTx.filter((t) => t.type === 'ingreso' && mk(t.date) === month);
+  const ingresos =activeTx.filter((t) => t.type === 'ingreso' && mk(t.date) === month);
 
   const totalIngresos = ingresos.reduce((s, t) => s + (t.cur === 'USD' ? t.amt * ((usdRates?.venta) || 1200) : t.amt), 0);
   const ingresosPorMiembro = {};
@@ -5229,6 +5299,11 @@ function MesTab({
                       <span style={{ fontWeight: 500, color: done ? P.sb : P.tx }}>{fmtS(t.amt, t.cur)}</span>
                       {!t.paused && dueInfo && <span style={{ color: dueInfo.color, fontWeight: 600, fontSize: 10, background: dueInfo.bg, borderRadius: 6, padding: '2px 7px' }}>{dueInfo.text}</span>}
                     </div>
+                    {(unpaidBySerie[t.serieId] || []).length > 0 && (
+                      <div style={{ fontSize: 10, fontWeight: 600, color: P.rd, marginTop: 3 }}>
+                        ⚠️ Sin pagar: {unpaidBySerie[t.serieId].map((k) => mkLabel(k)).join(', ')}
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                     <button onClick={() => onPauseSerie(t.serieId, !t.paused)} style={{ background: 'transparent', color: P.sb, border: 'none', padding: '4px 6px', fontSize: 14, cursor: 'pointer' }}>
@@ -5295,7 +5370,24 @@ function HomeTab({
   onGoFilter,
   tripMonth = [],
   onGoTrips,
+  onSkipService,
 }) {
+  // Vencimientos de servicios: meses impagos + lo que falta pagar este mes
+  const [showAllDues, setShowAllDues] = useState(false);
+  const dueRows = useMemo(() => {
+    const today = td();
+    const todayKey = mk(today);
+    const todayDay = Number(today.slice(8, 10));
+    const rows = [];
+    serviceDues(activeTx, today).forEach(({ tpl, due, unpaid, paidNow }) => {
+      unpaid.forEach((k) => rows.push({ tpl, k, due, overdue: true, sort: `${k}-${String(due).padStart(2, '0')}` }));
+      if (!paidNow && due >= todayDay) {
+        rows.push({ tpl, k: todayKey, due, overdue: false, days: due - todayDay, sort: `${todayKey}-${String(due).padStart(2, '0')}` });
+      }
+    });
+    return rows.sort((a, b) => (a.overdue === b.overdue ? a.sort.localeCompare(b.sort) : a.overdue ? -1 : 1));
+  }, [activeTx]);
+  const overdueCount = dueRows.filter((r) => r.overdue).length;
   const maxC = byCat.length ? byCat[0][1] : 1;
   const isDark = P.bg === P_DARK.bg;
   const catColor = (name) => {
@@ -5648,6 +5740,72 @@ function HomeTab({
         })()}
 
       </Box>
+
+      {/* Vencimientos de servicios (recurrentes) con los períodos sin pagar */}
+      {dueRows.length > 0 && (
+        <Box>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <span style={{ fontSize: 15, fontWeight: 700, color: P.tx }}>📅 Vencimientos</span>
+            {overdueCount > 0 && (
+              <span style={{ fontSize: 11, fontWeight: 700, color: P.rd, background: P.rb, borderRadius: 8, padding: '3px 8px' }}>
+                ⚠️ {overdueCount} sin pagar
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column' }}>
+            {(showAllDues ? dueRows : dueRows.slice(0, 6)).map((r) => {
+              const name = r.tpl.desc || r.tpl.sub || r.tpl.cat;
+              const fecha = `${String(r.due).padStart(2, '0')}/${r.k.slice(5, 7)}`;
+              const badge = r.overdue
+                ? { text: `Sin pagar · ${mkLabel(r.k)} (venció ${fecha})`, color: P.rd, bg: P.rb }
+                : r.days === 0
+                ? { text: 'Vence hoy', color: P.rd, bg: P.rb }
+                : r.days <= 3
+                ? { text: `Vence en ${r.days}d · ${fecha}`, color: P.am, bg: P.am + '22' }
+                : { text: `Vence ${fecha}`, color: P.sb, bg: P.c2 };
+              return (
+                <div key={r.tpl.serieId + r.k} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '9px 0', borderTop: `1px solid ${P.bd}` }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: P.tx, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name}</div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 3, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 10, fontWeight: 600, color: badge.color, background: badge.bg, borderRadius: 6, padding: '2px 7px' }}>{badge.text}</span>
+                      <span style={{ fontSize: 11, color: P.sb }}>{fmtS(r.tpl.amt, r.tpl.cur)}</span>
+                    </div>
+                  </div>
+                  {r.overdue && onSkipService && (
+                    <button
+                      type="button"
+                      onClick={() => { if (window.confirm(`¿No correspondía pagar "${name}" en ${mkLabel(r.k)}? Deja de figurar como impago.`)) onSkipService(r.tpl, r.k); }}
+                      title="No correspondía pagarlo ese mes"
+                      style={{ background: 'transparent', border: `1px solid ${P.bd}`, color: P.sb, borderRadius: 9, padding: '6px 8px', fontSize: 11, cursor: 'pointer', flexShrink: 0 }}
+                    >
+                      No correspondía
+                    </button>
+                  )}
+                  {onRegister && (
+                    <button
+                      type="button"
+                      onClick={() => onRegister(r.tpl, r.k)}
+                      title={`Marcar ${mkLabel(r.k)} como pagado`}
+                      style={{ background: r.overdue ? P.rd : P.gn, border: 'none', color: '#fff', borderRadius: 9, padding: '6px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                    >
+                      Pagado
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {dueRows.length > 6 && (
+            <div onClick={() => setShowAllDues((v) => !v)} style={{ fontSize: 12, fontWeight: 600, color: P.ac, cursor: 'pointer', textAlign: 'center', paddingTop: 8 }}>
+              {showAllDues ? 'Ver menos' : `Ver todos (${dueRows.length})`}
+            </div>
+          )}
+          <div style={{ fontSize: 10, color: P.sb, marginTop: 8 }}>
+            "Pagado" lo carga en el mes que corresponde con el monto de siempre; si cambió, editalo en Movimientos.
+          </div>
+        </Box>
+      )}
 
       {/* Por categoría */}
       {byCat.length > 0 && (() => {

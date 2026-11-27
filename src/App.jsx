@@ -453,7 +453,7 @@ const KEYWORD_SUBS = {
     'Bienestar': {
       'Gimnasio': ['gimnasio', 'gym', 'sportclub', 'pilates', 'yoga', 'crossfit'],
       'Salud': ['doctor', 'medico', 'médico', 'psicolog*', 'dentista', 'odontolog*', 'consulta', 'analisis', 'análisis', 'prepaga', 'obra social'],
-      'Farmacia': ['farmacia', 'remedio*', 'medicamento*'],
+      'Farmacia': ['farmacia', 'farmacity', 'remedio*', 'medicamento*'],
       'Educación': ['curso', 'facultad', 'colegio', 'libro*'],
     },
     'Entretenimiento': {
@@ -1330,6 +1330,8 @@ function MainApp({ user, onLogout }) {
   const [cur, setCur] = useState('ARS');
 
   const [showImport, setShowImport] = useState(false);
+  // Movimientos leídos de una foto en el bot, para revisarlos en Importar
+  const [importInit, setImportInit] = useState(null);
   const [showCats, setShowCats] = useState(false);
   const [showExchange, setShowExchange] = useState(false);
   const [viewScope, setViewScope] = useState('personal');
@@ -3032,7 +3034,11 @@ function MainApp({ user, onLogout }) {
           defaultDest={viewScope}
           customCats={mergedCustomCats}
           userName={user.displayName || user.email}
-          onClose={() => setShowImport(false)}
+          initial={importInit}
+          onClose={() => {
+            setShowImport(false);
+            setImportInit(null);
+          }}
         />
       )}
 
@@ -3060,6 +3066,11 @@ function MainApp({ user, onLogout }) {
           onResult={(guess) => {
             setShowBot(false);
             openAdd(guess.type, guess);
+          }}
+          onList={(list) => {
+            setShowBot(false);
+            setImportInit(list);
+            setShowImport(true);
           }}
         />
       )}
@@ -3625,7 +3636,7 @@ function CategoryManager({ mob, customCats, onSave, onClose, scopeLabel }) {
 }
 
 /* ── IMPORT MODAL ── */
-function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName }) {
+function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName, initial }) {
   const [parsed, setParsed] = useState(null);
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
@@ -3657,6 +3668,15 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
   };
   const updateRow = (id, patch) =>
     setRows((rs) => rs.map((r) => (r._id === id ? { ...r, ...patch } : r)));
+  // Movimientos leídos de una foto desde el bot: llegan ya armados
+  useEffect(() => {
+    if (initial) {
+      setFileName('Foto');
+      loadParsed(initial);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const [ocrPct, setOcrPct] = useState(null);
 
   const handleFile = (e) => {
     const file = e.target.files && e.target.files[0];
@@ -3667,6 +3687,30 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
     setRows([]);
     const isExcel = /\.xlsx?$/i.test(file.name);
     const isPDF = /\.pdf$/i.test(file.name);
+    const isImage = /^image\//.test(file.type) || /\.(jpe?g|png|webp|heic)$/i.test(file.name);
+    if (isImage) {
+      setParsing(true);
+      setOcrPct(0);
+      ocrImage(file, setOcrPct)
+        .then((raw) => {
+          const res = parsePhotoList(raw, {
+            gasto: getCats('gasto', customCats),
+            ingreso: getCats('ingreso', customCats),
+            ahorro: getCats('ahorro', customCats),
+          });
+          if (!res.valid.length) setError('No encontré movimientos en la foto. Probá con una captura más nítida, sin recortar los montos.');
+          else loadParsed(res);
+        })
+        .catch((err) => {
+          console.error('OCR error:', err);
+          setError('No se pudo leer la foto. Revisá la conexión (la primera vez descarga el lector) y probá de nuevo.');
+        })
+        .finally(() => {
+          setParsing(false);
+          setOcrPct(null);
+        });
+      return;
+    }
     const reader = new FileReader();
     reader.onerror = () => setError('No se pudo abrir el archivo.');
     if (isExcel) {
@@ -3799,8 +3843,9 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
         ) : (
           <>
             <p style={{ fontSize: 12, color: P.sb, margin: '6px 0 8px' }}>
-              Subí un <b>resumen bancario PDF</b> (Macro, Supervielle, Galicia)
-              o un archivo <b>Excel / CSV</b> con columnas <b>fecha</b> y <b>monto</b>.
+              Subí un <b>resumen bancario PDF</b> (Macro, Supervielle, Galicia),
+              un archivo <b>Excel / CSV</b> con columnas <b>fecha</b> y <b>monto</b>,
+              o una <b>foto o captura</b> de tus movimientos (Mercado Pago, home banking, etc.).
             </p>
             <button
               onClick={() => {
@@ -3850,10 +3895,10 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                 marginBottom: 14,
               }}
             >
-              {parsing ? '⏳ Leyendo PDF…' : fileName ? `📄 ${fileName}` : '📂 PDF del banco · Excel · CSV'}
+              {parsing ? (ocrPct != null ? `🔎 Leyendo la foto… ${ocrPct || ''}${ocrPct ? '%' : ''}` : '⏳ Leyendo PDF…') : fileName ? `📄 ${fileName}` : '📂 PDF del banco · Excel · CSV · Foto'}
               <input
                 type="file"
-                accept=".csv,.txt,.xlsx,.xls,.pdf,text/csv"
+                accept=".csv,.txt,.xlsx,.xls,.pdf,text/csv,image/*"
                 onChange={handleFile}
                 style={{ display: 'none' }}
               />
@@ -4155,7 +4200,157 @@ function readReceiptText(raw) {
   return { amt: n, date, phrase };
 }
 
-function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
+// Lee el texto de una imagen en el mismo navegador (Tesseract, gratis).
+// La primera vez descarga el lector en español; después queda en caché.
+async function ocrImage(file, onProgress) {
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker('spa', 1, {
+    logger: (m) => {
+      if (m.status === 'recognizing text' && onProgress) onProgress(Math.round((m.progress || 0) * 100));
+    },
+  });
+  try {
+    const { data } = await worker.recognize(file);
+    return data.text || '';
+  } finally {
+    worker.terminate().catch(() => {});
+  }
+}
+
+// ¿Es un ticket de compra? (tiene renglón TOTAL) → se carga un solo gasto
+function looksLikeTicket(raw) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .some((l) => /\btotal\b/i.test(l) && !/sub\s*-?\s*total/i.test(l));
+}
+
+// Captura con varios movimientos (actividad de Mercado Pago, home banking,
+// Ualá...): devuelve una fila por cada renglón con monto, con fecha, gasto o
+// ingreso según el signo/palabras, y categoría adivinada por el bot.
+const PHOTO_MONTHS = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8, sep: 9, set: 9, oct: 10, nov: 11, dic: 12 };
+function parsePhotoList(raw, categories) {
+  const today = td();
+  const lines = String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const mkDate = (d, mo, y) => {
+    if (!(mo >= 1 && mo <= 12 && d >= 1 && d <= 31)) return '';
+    let yy = y ? (String(y).length === 2 ? 2000 + +y : +y) : +today.slice(0, 4);
+    let iso = `${yy}-${pad2(mo)}-${pad2(d)}`;
+    if (!y && iso > today) iso = `${yy - 1}-${pad2(mo)}-${pad2(d)}`;
+    return iso <= today ? iso : '';
+  };
+  const dateIn = (l) => {
+    const low = l.toLowerCase();
+    if (/^hoy\b/.test(low)) return today;
+    if (/^ayer\b/.test(low)) {
+      const t = new Date(dayMs(today) - 86400000);
+      return t.toISOString().slice(0, 10);
+    }
+    // Con punto solo si es día.mes.año: "4.250" es un monto, no el 4 de febrero
+    let m = l.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/) || l.match(/\b(\d{1,2})\.(\d{1,2})\.(\d{2,4})\b/);
+    if (m) return mkDate(+m[1], +m[2], m[3]);
+    m = low.match(/\b(\d{1,2})\s*(?:de\s+)?(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s*(?:de\s+)?(\d{4}))?/);
+    if (m) return mkDate(+m[1], PHOTO_MONTHS[m[2]], m[3]);
+    return '';
+  };
+  // Montos con pinta de plata: con $ / US$, o con separador de miles o decimales
+  const moneyRe = /([+\-−–]?)\s*(US\$|U\$S|USD|\$)?\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2}\b|\d+)/gi;
+  const amountIn = (l) => {
+    const clean = l
+      .replace(/\b\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g, ' ')
+      .replace(/\d{1,2}:\d{2}(:\d{2})?\s*(hs|h)?/gi, ' ');
+    let best = null;
+    let m;
+    moneyRe.lastIndex = 0;
+    while ((m = moneyRe.exec(clean))) {
+      const hasCur = !!m[2];
+      let v = m[3];
+      const formatted = /[.,]/.test(v);
+      if (!hasCur && !formatted) continue; // "2 cuotas", "Nro 1234": no es plata
+      if (v.replace(/\D/g, '').length > 10) continue;
+      if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(v)) v = v.replace(/\./g, '').replace(',', '.');
+      else if (/^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(v)) v = v.replace(/,/g, '');
+      else v = v.replace(',', '.');
+      const n = Number(v);
+      if (!(n > 0)) continue;
+      if (!best || n > best.amt) best = { amt: n, sign: m[1], usd: /US|U\$S/i.test(m[2] || '') || /\bUSD\b|US\$/.test(l) };
+    }
+    return best;
+  };
+  const SKIP = /(saldo|disponible|\btotal\b|subtotal|l[ií]mite|cuotas? de|tasa|cft|tna|tea|rendimiento diario)/i;
+  const INC = /(recib|ingres|cobr|acredit|deposit|sueldo|haberes|reintegro|devoluci|te (transfiri|envi|pag)|rendimiento|intereses ganados)/i;
+  const textOf = (l) =>
+    l
+      .replace(/\b\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b/g, ' ')
+      .replace(moneyRe, ' ')
+      .replace(/\d{1,2}:\d{2}(:\d{2})?\s*(hs|h)?/gi, ' ')
+      .replace(/[^a-záéíóúñü0-9 &.'-]/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const valid = [];
+  const invalid = [];
+  let curDate = '';
+  let pending = []; // renglones de texto sin monto (descripción del próximo monto)
+  lines.forEach((l) => {
+    const d = dateIn(l);
+    const a = amountIn(l);
+    if (d && !a) {
+      curDate = d;
+      // un renglón que es solo fecha no es descripción
+      if (textOf(l).replace(/\b(hoy|ayer|de|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|[a-z]{3,}bre|enero|febrero|marzo|abril|mayo|junio|julio|agosto)\b/gi, '').trim().length < 3) return;
+    }
+    if (!a) {
+      const t = textOf(l);
+      if ((t.match(/[a-záéíóúñ]/gi) || []).length >= 3) pending = [...pending, t].slice(-2);
+      return;
+    }
+    const ctx = [...pending, l].join(' ');
+    pending = [];
+    if (SKIP.test(l)) return;
+    let desc = textOf(l);
+    if ((desc.match(/[a-záéíóúñ]/gi) || []).length < 3) desc = '';
+    // "Transferencia enviada" + "Juan Pérez": quedarse con lo más específico
+    const ctxTxt = ctx.replace(l, '').trim();
+    if (!desc) desc = textOf(ctxTxt);
+    if (!desc) {
+      invalid.push({ rowNum: l.slice(0, 20), reason: 'sin descripción' });
+      return;
+    }
+    const isInc = a.sign === '+' || (a.sign === '' && INC.test(ctx));
+    const type = isInc ? 'ingreso' : 'gasto';
+    const g = guessTransaction(`${isInc ? 'cobré' : 'gasté'} ${ctx.replace(/[\d$.,+\-−–]+/g, ' ')}`, { categories, defaultCur: a.usd ? 'USD' : 'ARS' });
+    let cat = g.type === type ? g.cat : (categories[type] || [])[0]?.n || 'Otros';
+    let sub = g.type === type ? g.sub : '';
+    // Sin coincidencia el bot devuelve la primera categoría (Alimentación):
+    // para gastos que no reconoce es mejor "Compras", como el import de PDF
+    const first = (categories[type] || [])[0]?.n;
+    if (type === 'gasto' && !sub && cat === first && !new RegExp(first, 'i').test(ctx) && (categories.gasto || []).some((c) => c.n === 'Compras')) {
+      cat = 'Compras';
+      sub = '';
+    }
+    // "Transferencia enviada Juan Pérez" → "Juan Pérez"
+    const short = desc.replace(/^(transferencia( enviada| recibida| realizada)?( a| de)?|transferiste a|te transfiri[oó]|pago( a| en| de)?|compra( en)?|env[ií]o de dinero( a)?|d[eé]bito( autom[aá]tico)?)\s+/i, '');
+    if ((short.match(/[a-záéíóúñ]/gi) || []).length >= 3) desc = short;
+    const nice = desc.charAt(0).toUpperCase() + desc.slice(1).toLowerCase();
+    valid.push({
+      type,
+      cat,
+      sub,
+      amt: Math.round(a.amt * 100) / 100,
+      desc: nice.slice(0, 60),
+      date: dateIn(l) || curDate || today,
+      cur: a.usd ? 'USD' : 'ARS',
+      recurring: false,
+      ...(type === 'gasto' ? { pay: 'transferencia' } : {}),
+      imported: true,
+    });
+  });
+  return { valid, invalid };
+}
+
+function BotModal({ mob, cur, customCats, clients = [], onClose, onResult, onList }) {
   const [text, setText] = useState('');
   const [error, setError] = useState(null);
   // Foto de un ticket / captura: se lee en el mismo celular (Tesseract, gratis)
@@ -4165,16 +4360,22 @@ function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
     if (!file) return;
     setError(null);
     setOcr({ busy: true, pct: 0 });
-    let worker;
     try {
-      const { createWorker } = await import('tesseract.js');
-      worker = await createWorker('spa', 1, {
-        logger: (m) => {
-          if (m.status === 'recognizing text') setOcr((o) => ({ ...o, busy: true, pct: Math.round((m.progress || 0) * 100) }));
-        },
-      });
-      const { data } = await worker.recognize(file);
-      const r = readReceiptText(data.text);
+      const raw = await ocrImage(file, (pct) => setOcr((o) => ({ ...o, busy: true, pct })));
+      // Captura con varios movimientos (no un ticket) → lista para revisar
+      if (onList && !looksLikeTicket(raw)) {
+        const list = parsePhotoList(raw, {
+          gasto: getCats('gasto', customCats),
+          ingreso: getCats('ingreso', customCats),
+          ahorro: getCats('ahorro', customCats),
+        });
+        if (list.valid.length >= 2) {
+          setOcr(null);
+          onList(list);
+          return;
+        }
+      }
+      const r = readReceiptText(raw);
       if (!r.amt) {
         setOcr(null);
         setError('No pude encontrar el total en la foto. Probá con una foto más derecha y con buena luz, o escribilo vos.');
@@ -4187,7 +4388,6 @@ function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
       setOcr(null);
       setError('No se pudo leer la foto. Revisá la conexión (la primera vez descarga el lector) y probá de nuevo.');
     } finally {
-      if (worker) worker.terminate().catch(() => {});
       if (fileRef.current) fileRef.current.value = '';
     }
   };
@@ -4254,7 +4454,7 @@ function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
           onClick={() => fileRef.current?.click()}
           style={{ width: '100%', marginBottom: 10, background: P.c2, border: `1px dashed ${P.bd}`, color: P.tx, padding: '11px', borderRadius: 14, cursor: ocr?.busy ? 'default' : 'pointer', fontSize: 13, fontWeight: 600 }}
         >
-          {ocr?.busy ? `🔎 Leyendo la foto... ${ocr.pct ? ocr.pct + '%' : ''}` : '📷 Sacá o subí una foto del ticket o la transferencia'}
+          {ocr?.busy ? `🔎 Leyendo la foto... ${ocr.pct ? ocr.pct + '%' : ''}` : '📷 Foto de un ticket o captura de tus movimientos'}
         </button>
         {ocr?.note && (
           <div style={{ fontSize: 11, color: P.sb, margin: '-4px 0 8px' }}>

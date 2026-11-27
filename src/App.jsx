@@ -2006,6 +2006,25 @@ function MainApp({ user, onLogout }) {
     myGroups.forEach((g) => (m[g.id] = g.trips || []));
     return m;
   }, [settings.trips, myGroups]);
+  // Inversiones (Metas > Mis inversiones): mismo esquema que los viajes, campo "investments"
+  const investmentsByScope = useMemo(() => {
+    const m = { personal: settings.investments || [] };
+    myGroups.forEach((g) => (m[g.id] = g.investments || []));
+    return m;
+  }, [settings.investments, myGroups]);
+  const saveInvestments = async (investments) => {
+    try {
+      if (viewScope !== 'personal') {
+        await updateDoc(doc(db, 'groups', viewScope), { investments });
+      } else {
+        setSettings((s) => ({ ...s, investments }));
+        await updateDoc(doc(db, 'users', user.uid), { investments });
+      }
+    } catch (e) {
+      console.error('saveInvestments error:', e);
+      notify('No pudimos guardar la inversión. Probá de nuevo.', 'error');
+    }
+  };
   const saveTrips = async (trips) => {
     try {
       if (viewScope !== 'personal') {
@@ -2762,6 +2781,8 @@ function MainApp({ user, onLogout }) {
             cards={settings.cards || []}
             trips={tripsByScope[viewScope] || []}
             saveTrips={saveTrips}
+            investments={investmentsByScope[viewScope] || []}
+            saveInvestments={saveInvestments}
             scopeTx={activeTx}
             onEdit={openEdit}
           />
@@ -6780,6 +6801,8 @@ function GoalsTab({
   cards = [],
   trips = [],
   saveTrips,
+  investments = [],
+  saveInvestments,
   scopeTx = [],
   onEdit,
 }) {
@@ -7194,6 +7217,8 @@ function GoalsTab({
         )}
       </Box>
 
+      <InvestBox investments={investments} saveInvestments={saveInvestments} cur={cur} onAdd={onAdd} />
+
       <Box>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
           <Lbl>🏦 Ahorro mes a mes</Lbl>
@@ -7481,6 +7506,474 @@ function GoalsTab({
 
       <TripsBox trips={trips} saveTrips={saveTrips} scopeTx={scopeTx} cur={cur} onAdd={onAdd} onEdit={onEdit} />
     </div>
+  );
+}
+
+/* ── INVERSIONES (en Metas) ── */
+// Cada inversión guarda lo que pusiste (aportes/retiros), los saldos que vas
+// anotando a mano y, si crece con tasa (plazo fijo, FCI, cuenta remunerada),
+// la TNA vigente desde cada fecha. Viven en el doc del grupo o del usuario,
+// campo "investments", igual que los viajes.
+const INV_TYPES = [
+  { k: 'Plazo fijo', i: '🏦', mode: 'tasa', sub: 'Plazo fijo' },
+  { k: 'Cuenta remunerada', i: '💸', mode: 'tasa', sub: 'Fondos' },
+  { k: 'FCI', i: '📊', mode: 'tasa', sub: 'Fondos' },
+  { k: 'Acciones / CEDEARs', i: '📈', mode: 'manual', sub: 'Acciones' },
+  { k: 'Bonos / ONs', i: '📜', mode: 'manual', sub: 'Bonos' },
+  { k: 'Cripto', i: '🪙', mode: 'manual', sub: 'Cripto' },
+  { k: 'Dólares', i: '💵', mode: 'manual', sub: 'Otros' },
+  { k: 'Otro', i: '🎯', mode: 'manual', sub: 'Otros' },
+];
+const INV_PLATFORMS = ['Cocos', 'Mercado Pago', 'IOL', 'Balanz', 'Ualá', 'Naranja X', 'Banco', 'Binance'];
+const invType = (k) => INV_TYPES.find((t) => t.k === k) || INV_TYPES[INV_TYPES.length - 1];
+const dayMs = (d) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10));
+const daysBetween = (a, b) => Math.max(0, Math.round((dayMs(b) - dayMs(a)) / 86400000));
+
+// Recorre la historia de la inversión en orden y devuelve cuánto vale hoy.
+// Entre fecha y fecha el saldo crece con la TNA vigente (interés diario
+// compuesto; 0 si se actualiza a mano). Un saldo anotado a mano pisa la
+// estimación de ese día: así se puede "ajustar al saldo real" en cualquier modo.
+function invState(inv, today = td(), mep = 0) {
+  const ord = { r: 0, m: 1, v: 2 };
+  const ev = [
+    ...(inv.rates || []).map((r) => ({ d: r.date, t: 'r', tna: r.tna })),
+    ...(inv.moves || []).map((m) => ({ d: m.date, t: 'm', ...m })),
+    ...(inv.vals || []).map((v) => ({ d: v.date, t: 'v', amt: v.amt })),
+  ]
+    .filter((e) => e.d && e.d <= today)
+    .sort((a, b) => a.d.localeCompare(b.d) || ord[a.t] - ord[b.t]);
+  const tasa = inv.mode === 'tasa';
+  let bal = 0;
+  let tna = 0;
+  let last = null;
+  let capital = 0;
+  let capUsd = 0;
+  let usdOk = true;
+  let lastTouch = null;
+  const grow = (to) => {
+    if (last && tasa && tna > 0 && bal > 0) bal *= Math.pow(1 + tna / 36500, daysBetween(last, to));
+    last = to;
+  };
+  ev.forEach((e) => {
+    grow(e.d);
+    if (e.t === 'r') tna = e.tna;
+    if (e.t === 'm') {
+      const s = e.kind === 'retiro' ? -1 : 1;
+      bal = Math.max(0, bal + s * e.amt);
+      capital += s * e.amt;
+      if (inv.cur === 'ARS') {
+        if (e.fx > 0) capUsd += (s * e.amt) / e.fx;
+        else usdOk = false;
+      }
+      lastTouch = e.d;
+    }
+    if (e.t === 'v') {
+      bal = e.amt;
+      lastTouch = e.d;
+    }
+  });
+  grow(today);
+  const gain = bal - capital;
+  const pct = capital > 0 ? (gain / capital) * 100 : null;
+  // Para inversiones en pesos: cuánto rindió medido en dólares (MEP del día
+  // de cada aporte vs. MEP de hoy). Es lo que muestra si le ganaste al dólar.
+  let usd = null;
+  if (inv.cur === 'ARS' && usdOk && capUsd > 0 && mep > 0) {
+    const hoyUsd = bal / mep;
+    usd = { cap: capUsd, hoy: hoyUsd, pct: ((hoyUsd - capUsd) / capUsd) * 100 };
+  }
+  return { value: bal, capital, gain, pct, tna, lastTouch, usd };
+}
+
+function InvestBox({ investments = [], saveInvestments, cur, onAdd }) {
+  const [mep, setMep] = useState(0);
+  useEffect(() => {
+    // Dólar MEP (bolsa): el que se usa para invertir. Si falla, blue.
+    fetch('https://dolarapi.com/v1/dolares/bolsa')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.venta > 0) setMep(Math.round(d.venta));
+        else throw new Error('sin MEP');
+      })
+      .catch(() =>
+        fetch('https://api.bluelytics.com.ar/v2/latest')
+          .then((r) => r.json())
+          .then((d) => setMep(Math.round(d.blue?.value_sell) || 0))
+          .catch(() => {})
+      );
+  }, []);
+  const today = td();
+  const num = (v) => {
+    const s = String(v || '').trim();
+    // "1.500.000" / "1500,50" / "1500.5"
+    if (s.includes(',')) return Number(s.replace(/\./g, '').replace(',', '.')) || 0;
+    if (/^\d{1,3}(\.\d{3})+$/.test(s)) return Number(s.replace(/\./g, '')) || 0;
+    return Number(s) || 0;
+  };
+  const iS = { background: P.cd, border: `1px solid ${P.bd}`, color: P.tx, padding: '9px 11px', borderRadius: 10, fontSize: 13, width: '100%', boxSizing: 'border-box' };
+  const btnS = (bg, color) => ({ background: bg, color, border: 'none', borderRadius: 10, padding: '9px 12px', fontSize: 12, fontWeight: 700, cursor: 'pointer' });
+  const chip = (on) => ({ ...btnS(on ? P.ac : P.cd, on ? '#fff' : P.tx), border: `1px solid ${on ? P.ac : P.bd}`, padding: '6px 10px', fontWeight: 600 });
+  const pctTxt = (p) => (p == null ? '' : `${p >= 0 ? '+' : '−'}${Math.abs(p).toLocaleString('es-AR', { maximumFractionDigits: 1 })}%`);
+  const gainColor = (g) => (g > 0.5 ? P.gn : g < -0.5 ? P.rd : P.sb);
+  const ago = (d) => {
+    if (!d) return '';
+    const n = daysBetween(d, today);
+    return n === 0 ? 'hoy' : n === 1 ? 'ayer' : `hace ${n} días`;
+  };
+  const dShort = (d) => d.split('-').reverse().join('/');
+  const upd = (id, patch) => saveInvestments(investments.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+
+  // ── Nueva inversión ──
+  const emptyNew = { name: '', type: 'FCI', platform: '', cur: 'USD', amt: '', date: today, mode: 'tasa', tna: '', now: '', asAhorro: false };
+  const [showNew, setShowNew] = useState(false);
+  const [nf, setNf] = useState(emptyNew);
+  const create = () => {
+    const amt = num(nf.amt);
+    if (!amt) return notify('Poné cuánto invertiste.', 'error');
+    if (nf.mode === 'tasa' && !num(nf.tna)) return notify('Poné la tasa anual (TNA) o elegí "Lo actualizo yo".', 'error');
+    const date = nf.date || today;
+    const t = invType(nf.type);
+    const inv = {
+      id: newId(),
+      name: nf.name.trim() || `${t.k}${nf.platform ? ' en ' + nf.platform.trim() : ''}`,
+      type: nf.type,
+      platform: nf.platform.trim(),
+      cur: nf.cur,
+      mode: nf.mode,
+      moves: [{ id: newId(), date, kind: 'aporte', amt, ...(nf.cur === 'ARS' && mep ? { fx: mep } : {}) }],
+      vals: nf.mode === 'manual' && num(nf.now) ? [{ id: newId(), date: today, amt: num(nf.now) }] : [],
+      rates: nf.mode === 'tasa' ? [{ id: newId(), date, tna: num(nf.tna) }] : [],
+      created: today,
+    };
+    saveInvestments([...investments, inv]);
+    if (nf.asAhorro && onAdd) onAdd('ahorro', { cat: 'Inversiones', sub: t.sub, amt, cur: nf.cur, desc: inv.name, date });
+    setNf(emptyNew);
+    setShowNew(false);
+    setOpenId(inv.id);
+  };
+
+  // ── Acciones sobre una inversión ──
+  const [openId, setOpenId] = useState(null);
+  // act = { id, kind: 'val' | 'aporte' | 'retiro' | 'tna' | 'edit' }
+  const [act, setAct] = useState(null);
+  const [af, setAf] = useState({ amt: '', date: today, asAhorro: false, name: '', platform: '' });
+  const [confirmDel, setConfirmDel] = useState(null);
+  const openAct = (inv, kind) => {
+    setAct({ id: inv.id, kind });
+    setAf({ amt: '', date: today, asAhorro: false, name: inv.name, platform: inv.platform || '' });
+  };
+  const doAct = (inv) => {
+    const k = act.kind;
+    if (k === 'edit') {
+      if (!af.name.trim()) return;
+      upd(inv.id, { name: af.name.trim(), platform: af.platform.trim() });
+      return setAct(null);
+    }
+    const v = num(af.amt);
+    if (!v) return notify(k === 'tna' ? 'Poné la nueva TNA.' : 'Poné un monto.', 'error');
+    const date = af.date || today;
+    if (k === 'val') upd(inv.id, { vals: [...(inv.vals || []), { id: newId(), date, amt: v }] });
+    if (k === 'tna') upd(inv.id, { rates: [...(inv.rates || []), { id: newId(), date, tna: v }] });
+    if (k === 'aporte' || k === 'retiro') {
+      upd(inv.id, { moves: [...(inv.moves || []), { id: newId(), date, kind: k, amt: v, ...(inv.cur === 'ARS' && mep ? { fx: mep } : {}) }] });
+      if (k === 'aporte' && af.asAhorro && onAdd) onAdd('ahorro', { cat: 'Inversiones', sub: invType(inv.type).sub, amt: v, cur: inv.cur, desc: inv.name, date });
+    }
+    setAct(null);
+  };
+  const delEvent = (inv, field, id) => upd(inv.id, { [field]: (inv[field] || []).filter((e) => e.id !== id) });
+
+  // ── Totales ──
+  const rows = investments.map((inv) => ({ inv, st: invState(inv, today, mep) }));
+  const byCur = {};
+  rows.forEach(({ inv, st }) => {
+    const c = inv.cur;
+    if (!byCur[c]) byCur[c] = { capital: 0, value: 0 };
+    byCur[c].capital += st.capital;
+    byCur[c].value += st.value;
+  });
+  const curs = Object.keys(byCur).sort((a, b) => (a === 'USD' ? -1 : 0) - (b === 'USD' ? -1 : 0));
+  const totUsd = mep ? curs.reduce((s, c) => s + (c === 'USD' ? byCur[c].value : byCur[c].value / mep), 0) : 0;
+
+  const actForm = (inv) => {
+    const k = act.kind;
+    const label = {
+      val: `¿Cuánto tenés hoy en ${inv.platform || 'esta inversión'}?`,
+      aporte: '¿Cuánto pusiste?',
+      retiro: '¿Cuánto sacaste?',
+      tna: 'Nueva tasa anual (TNA %)',
+    }[k];
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, background: P.c2, borderRadius: 12, padding: 12 }}>
+        {k === 'edit' ? (
+          <>
+            <Lbl>Nombre</Lbl>
+            <input value={af.name} onChange={(e) => setAf({ ...af, name: e.target.value })} style={iS} />
+            <Lbl>Dónde está</Lbl>
+            <input value={af.platform} placeholder="Ej: Cocos" onChange={(e) => setAf({ ...af, platform: e.target.value })} style={iS} />
+          </>
+        ) : (
+          <>
+            <Lbl>{label}</Lbl>
+            <input autoFocus inputMode="decimal" placeholder={k === 'tna' ? 'Ej: 32' : inv.cur === 'USD' ? 'US$' : '$'} value={af.amt} onChange={(e) => setAf({ ...af, amt: e.target.value })} style={iS} />
+            {k === 'val' && (
+              <div style={{ fontSize: 11, color: P.sb }}>Copiá el saldo que te muestra la app donde invertiste. Con eso calculamos cuánto ganaste.</div>
+            )}
+            <div>
+              <Lbl>{k === 'tna' ? 'Desde' : 'Fecha'}</Lbl>
+              <input type="date" value={af.date} max={today} onChange={(e) => setAf({ ...af, date: e.target.value })} style={iS} />
+            </div>
+            {k === 'aporte' && onAdd && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: P.tx, cursor: 'pointer' }}>
+                <input type="checkbox" checked={af.asAhorro} onChange={(e) => setAf({ ...af, asAhorro: e.target.checked })} />
+                También anotarlo como ahorro en mis movimientos
+              </label>
+            )}
+          </>
+        )}
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" onClick={() => setAct(null)} style={{ ...btnS(P.cd, P.tx), border: `1px solid ${P.bd}`, flex: 1 }}>Cancelar</button>
+          <button type="button" onClick={() => doAct(inv)} style={{ ...btnS(P.ac, '#fff'), flex: 2 }}>Guardar</button>
+        </div>
+      </div>
+    );
+  };
+
+  const history = (inv) => {
+    const items = [
+      ...(inv.moves || []).map((m) => ({ ...m, field: 'moves', txt: m.kind === 'retiro' ? `Sacaste ${fmt(m.amt, inv.cur)}` : `Pusiste ${fmt(m.amt, inv.cur)}`, color: m.kind === 'retiro' ? P.rd : P.tx })),
+      ...(inv.vals || []).map((v) => ({ ...v, field: 'vals', txt: `Saldo: ${fmt(v.amt, inv.cur)}`, color: P.ac })),
+      ...(inv.rates || []).map((r) => ({ ...r, field: 'rates', txt: `Tasa ${r.tna}% anual`, color: P.sb })),
+    ].sort((a, b) => b.date.localeCompare(a.date) || (b.field === 'vals') - (a.field === 'vals'));
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <Lbl>Historial</Lbl>
+        {items.map((e) => (
+          <div key={e.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, padding: '6px 0', borderBottom: `1px solid ${P.bd}` }}>
+            <span style={{ color: P.sb, width: 70, flexShrink: 0 }}>{dShort(e.date)}</span>
+            <span style={{ flex: 1, color: e.color, fontWeight: 600 }}>{e.txt}</span>
+            {/* El primer aporte no se borra: es la base de la inversión */}
+            {!(e.field === 'moves' && inv.moves.length === 1) && !(e.field === 'rates' && inv.rates.length === 1) && (
+              <span onClick={() => delEvent(inv, e.field, e.id)} title="Borrar" style={{ color: P.sb, cursor: 'pointer', padding: '0 4px' }}>✕</span>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  return (
+    <Box>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+        <Lbl>📈 Mis inversiones</Lbl>
+        <span onClick={() => setShowNew((v) => !v)} style={{ fontSize: 12, fontWeight: 700, color: P.ac, cursor: 'pointer' }}>
+          {showNew ? 'Cancelar' : '+ Nueva inversión'}
+        </span>
+      </div>
+      <div style={{ fontSize: 11, color: P.sb, marginBottom: 12 }}>
+        Anotá cuánto pusiste y dónde. Cada tanto actualizás el saldo (o ponés la tasa) y te mostramos cuánto ganaste.
+      </div>
+
+      {/* Resumen total */}
+      {rows.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+          {curs.map((c) => {
+            const t = byCur[c];
+            const g = t.value - t.capital;
+            return (
+              <div key={c} style={{ background: P.c2, borderRadius: 14, padding: 14 }}>
+                <div style={{ fontSize: 11, color: P.sb, fontWeight: 600 }}>Hoy tenés {c === 'USD' ? 'en dólares' : 'en pesos'}</div>
+                <div style={{ fontSize: 24, fontWeight: 800, color: P.tx, fontVariantNumeric: 'tabular-nums', margin: '2px 0' }}>{fmt(t.value, c)}</div>
+                <div style={{ fontSize: 12, color: P.sb }}>
+                  Pusiste {fmt(t.capital, c)} ·{' '}
+                  <b style={{ color: gainColor(g) }}>
+                    {g >= 0 ? 'ganaste' : 'perdiste'} {fmt(g, c)} {t.capital > 0 ? `(${pctTxt((g / t.capital) * 100)})` : ''}
+                  </b>
+                </div>
+              </div>
+            );
+          })}
+          {curs.length > 1 && totUsd > 0 && (
+            <div style={{ fontSize: 12, color: P.sb, textAlign: 'center' }}>
+              Todo junto ≈ <b style={{ color: P.tx }}>{fmt(totUsd, 'USD')}</b> (dólar MEP {fmt(mep, 'ARS')})
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Formulario nueva inversión */}
+      {showNew && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, background: P.c2, borderRadius: 12, padding: 12, marginBottom: 12 }}>
+          <div>
+            <Lbl>¿En qué invertiste?</Lbl>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+              {INV_TYPES.map((t) => (
+                <button key={t.k} type="button" onClick={() => setNf({ ...nf, type: t.k, mode: t.mode, cur: t.k === 'Dólares' ? 'USD' : nf.cur })} style={chip(nf.type === t.k)}>
+                  {t.i} {t.k}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <Lbl>¿Dónde?</Lbl>
+            <input placeholder="Ej: Cocos" value={nf.platform} onChange={(e) => setNf({ ...nf, platform: e.target.value })} style={iS} />
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+              {INV_PLATFORMS.map((p) => (
+                <span key={p} onClick={() => setNf({ ...nf, platform: p })} style={{ fontSize: 11, padding: '4px 9px', borderRadius: 20, cursor: 'pointer', background: nf.platform === p ? P.ab : P.cd, color: nf.platform === p ? P.ac : P.sb, border: `1px solid ${P.bd}` }}>
+                  {p}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div>
+            <Lbl>¿En qué moneda?</Lbl>
+            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+              {['USD', 'ARS'].map((c) => (
+                <button key={c} type="button" onClick={() => setNf({ ...nf, cur: c })} style={{ ...chip(nf.cur === c), flex: 1 }}>
+                  {c === 'USD' ? '💵 Dólares' : '🇦🇷 Pesos'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 3 }}>
+              <Lbl>¿Cuánto pusiste?</Lbl>
+              <input inputMode="decimal" placeholder={nf.cur === 'USD' ? 'US$' : '$'} value={nf.amt} onChange={(e) => setNf({ ...nf, amt: e.target.value })} style={iS} />
+            </div>
+            <div style={{ flex: 2 }}>
+              <Lbl>¿Cuándo?</Lbl>
+              <input type="date" value={nf.date} max={today} onChange={(e) => setNf({ ...nf, date: e.target.value })} style={iS} />
+            </div>
+          </div>
+          <div>
+            <Lbl>¿Cómo se actualiza cuánto tenés?</Lbl>
+            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+              <button type="button" onClick={() => setNf({ ...nf, mode: 'manual' })} style={{ ...chip(nf.mode === 'manual'), flex: 1 }}>✍️ Lo actualizo yo</button>
+              <button type="button" onClick={() => setNf({ ...nf, mode: 'tasa' })} style={{ ...chip(nf.mode === 'tasa'), flex: 1 }}>⏱️ Crece con una tasa</button>
+            </div>
+            <div style={{ fontSize: 11, color: P.sb, marginTop: 6 }}>
+              {nf.mode === 'tasa'
+                ? 'Para plazo fijo, FCI o cuenta remunerada: ponés la TNA y la app suma el interés todos los días.'
+                : 'Para acciones, cripto o lo que cambie de valor: cada tanto anotás el saldo que ves en la app donde invertiste.'}
+            </div>
+          </div>
+          {nf.mode === 'tasa' ? (
+            <div>
+              <Lbl>Tasa anual (TNA %)</Lbl>
+              <input inputMode="decimal" placeholder="Ej: 32" value={nf.tna} onChange={(e) => setNf({ ...nf, tna: e.target.value })} style={iS} />
+            </div>
+          ) : (
+            nf.date < today && (
+              <div>
+                <Lbl>¿Cuánto tenés hoy? (opcional)</Lbl>
+                <input inputMode="decimal" placeholder="Si no sabés, dejalo vacío" value={nf.now} onChange={(e) => setNf({ ...nf, now: e.target.value })} style={iS} />
+              </div>
+            )
+          )}
+          <div>
+            <Lbl>Nombre (opcional)</Lbl>
+            <input placeholder={`Ej: ${invType(nf.type).k}${nf.platform ? ' en ' + nf.platform : ''}`} value={nf.name} onChange={(e) => setNf({ ...nf, name: e.target.value })} style={iS} />
+          </div>
+          {onAdd && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: P.tx, cursor: 'pointer' }}>
+              <input type="checkbox" checked={nf.asAhorro} onChange={(e) => setNf({ ...nf, asAhorro: e.target.checked })} />
+              También anotarlo como ahorro en mis movimientos
+            </label>
+          )}
+          <button type="button" onClick={create} style={btnS(P.ac, '#fff')}>Guardar inversión</button>
+        </div>
+      )}
+
+      {!rows.length && !showNew && (
+        <div style={{ fontSize: 12, color: P.sb }}>Todavía no cargaste inversiones. Tocá "+ Nueva inversión".</div>
+      )}
+
+      {/* Lista */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {rows.map(({ inv, st }) => {
+          const open = openId === inv.id;
+          const t = invType(inv.type);
+          const stale = inv.mode === 'manual' && st.lastTouch && daysBetween(st.lastTouch, today) > 30;
+          return (
+            <div key={inv.id} style={{ border: `1px solid ${P.bd}`, borderRadius: 14, overflow: 'hidden' }}>
+              <div onClick={() => { setOpenId(open ? null : inv.id); setAct(null); setConfirmDel(null); }} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: 12, cursor: 'pointer' }}>
+                <span style={{ fontSize: 20 }}>{t.i}</span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: P.tx, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{inv.name}</div>
+                  <div style={{ fontSize: 11, color: stale ? P.am : P.sb }}>
+                    {inv.mode === 'tasa' ? `TNA ${st.tna}% · se actualiza sola` : stale ? `⚠️ Actualizado ${ago(st.lastTouch)}` : `Actualizado ${ago(st.lastTouch)}`}
+                  </div>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontSize: 14, fontWeight: 800, color: P.tx, fontVariantNumeric: 'tabular-nums' }}>{fmt(st.value, inv.cur)}</div>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: gainColor(st.gain) }}>
+                    {st.gain >= 0 ? '+' : '−'}{fmt(st.gain, inv.cur)} {pctTxt(st.pct)}
+                  </div>
+                </div>
+              </div>
+
+              {open && (
+                <div style={{ padding: '0 12px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', gap: 8, fontSize: 12 }}>
+                    <div style={{ flex: 1, background: P.c2, borderRadius: 10, padding: 10 }}>
+                      <div style={{ color: P.sb, fontSize: 11 }}>Pusiste</div>
+                      <b style={{ color: P.tx }}>{fmt(st.capital, inv.cur)}</b>
+                    </div>
+                    <div style={{ flex: 1, background: P.c2, borderRadius: 10, padding: 10 }}>
+                      <div style={{ color: P.sb, fontSize: 11 }}>Hoy vale</div>
+                      <b style={{ color: P.tx }}>{fmt(st.value, inv.cur)}</b>
+                    </div>
+                    <div style={{ flex: 1, background: P.c2, borderRadius: 10, padding: 10 }}>
+                      <div style={{ color: P.sb, fontSize: 11 }}>{st.gain >= 0 ? 'Ganaste' : 'Perdiste'}</div>
+                      <b style={{ color: gainColor(st.gain) }}>{fmt(st.gain, inv.cur)}</b>
+                    </div>
+                  </div>
+                  {st.usd && (
+                    <div style={{ fontSize: 12, color: P.sb, background: P.c2, borderRadius: 10, padding: 10 }}>
+                      💵 Medido en dólares: pusiste ≈ {fmt(st.usd.cap, 'USD')} y hoy son ≈ {fmt(st.usd.hoy, 'USD')}{' '}
+                      <b style={{ color: gainColor(st.usd.hoy - st.usd.cap) }}>({pctTxt(st.usd.pct)})</b>.{' '}
+                      {st.usd.pct >= 0 ? 'Le estás ganando al dólar.' : 'Por ahora el dólar subió más que tu inversión.'}
+                    </div>
+                  )}
+                  {inv.mode === 'tasa' && (
+                    <div style={{ fontSize: 11, color: P.sb }}>
+                      Es una estimación con la TNA. Si querés que coincida exacto, tocá "Actualizar saldo" y poné lo que ves en {inv.platform || 'tu cuenta'}.
+                    </div>
+                  )}
+
+                  {act?.id === inv.id ? (
+                    actForm(inv)
+                  ) : (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" onClick={() => openAct(inv, 'val')} style={{ ...btnS(P.ac, '#fff'), flex: '1 1 100%' }}>🔄 Actualizar saldo</button>
+                      <button type="button" onClick={() => openAct(inv, 'aporte')} style={{ ...btnS(P.gb, P.gn), flex: 1 }}>+ Puse más</button>
+                      <button type="button" onClick={() => openAct(inv, 'retiro')} style={{ ...btnS(P.rb, P.rd), flex: 1 }}>− Saqué</button>
+                      {inv.mode === 'tasa' && (
+                        <button type="button" onClick={() => openAct(inv, 'tna')} style={{ ...btnS(P.c2, P.tx), flex: 1 }}>Cambió la tasa</button>
+                      )}
+                    </div>
+                  )}
+
+                  {history(inv)}
+
+                  <div style={{ display: 'flex', gap: 14, justifyContent: 'flex-end', fontSize: 12 }}>
+                    <span onClick={() => openAct(inv, 'edit')} style={{ color: P.ac, cursor: 'pointer', fontWeight: 600 }}>Editar</span>
+                    {confirmDel === inv.id ? (
+                      <span style={{ color: P.rd, fontWeight: 600 }}>
+                        ¿Borrar esta inversión?{' '}
+                        <span onClick={() => { saveInvestments(investments.filter((x) => x.id !== inv.id)); setConfirmDel(null); setOpenId(null); }} style={{ cursor: 'pointer', textDecoration: 'underline' }}>Sí</span>{' '}
+                        · <span onClick={() => setConfirmDel(null)} style={{ cursor: 'pointer', color: P.sb }}>No</span>
+                      </span>
+                    ) : (
+                      <span onClick={() => setConfirmDel(inv.id)} style={{ color: P.rd, cursor: 'pointer', fontWeight: 600 }}>Borrar</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </Box>
   );
 }
 

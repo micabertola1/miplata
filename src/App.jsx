@@ -4077,9 +4077,120 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
 }
 
 /* ── BOT: clasifica texto libre con IA ── */
+// Lee el texto de una foto (ticket, factura, captura de transferencia) y
+// arma una frase para el bot: "Gasté 12500 en Supermercado Día". Busca el
+// TOTAL (no el subtotal), la fecha y el nombre del comercio.
+function readReceiptText(raw) {
+  const lines = String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const money = (s) => {
+    const out = [];
+    // Saca CUIT, teléfonos, fechas y horas para que no parezcan montos
+    const clean = s
+      .replace(/\d{2}-?\d{8}-?\d/g, ' ')
+      .replace(/\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}/g, ' ')
+      .replace(/\d{1,2}:\d{2}(:\d{2})?/g, ' ');
+    const re = /\d[\d.,]*/g;
+    let m;
+    while ((m = re.exec(clean))) {
+      let v = m[0].replace(/[.,]$/, '');
+      if (v.replace(/\D/g, '').length > 9) continue;
+      if (/^\d{1,3}(\.\d{3})+$/.test(v)) v = v.replace(/\./g, '');
+      else if (/^\d{1,3}(,\d{3})+$/.test(v)) v = v.replace(/,/g, '');
+      const n = parseAmount(v);
+      if (n > 0) out.push(n);
+    }
+    return out;
+  };
+  const near = (i) => {
+    const a = money(lines[i]);
+    return a.length ? a : lines[i + 1] ? money(lines[i + 1]) : [];
+  };
+  let amt = 0;
+  // 1) Renglón TOTAL (el último, que suele ser "TOTAL A PAGAR"), nunca SUBTOTAL
+  for (let i = lines.length - 1; i >= 0 && !amt; i--) {
+    if (/total/i.test(lines[i]) && !/sub\s*-?\s*total/i.test(lines[i])) {
+      const a = near(i);
+      if (a.length) amt = Math.max(...a);
+    }
+  }
+  // 2) Capturas de transferencias / pagos
+  for (let i = 0; i < lines.length && !amt; i++) {
+    if (/(importe|monto|a pagar|pagaste|transferiste|enviaste|recibiste|te transfiri|te envi|cobraste)/i.test(lines[i])) {
+      const a = near(i);
+      if (a.length) amt = Math.max(...a);
+    }
+  }
+  // 3) Renglones con signo $
+  if (!amt) {
+    const a = lines.filter((l) => /\$/.test(l)).flatMap(money);
+    if (a.length) amt = Math.max(...a);
+  }
+
+  let date = '';
+  const dm = String(raw || '').match(/\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b/);
+  if (dm) {
+    const y = dm[3].length === 2 ? '20' + dm[3] : dm[3];
+    const mo = Number(dm[2]);
+    const d = Number(dm[1]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && +y >= 2000) {
+      const iso = `${y}-${pad2(mo)}-${pad2(d)}`;
+      if (iso <= td()) date = iso;
+    }
+  }
+
+  const ingreso = /(recibiste|te transfiri|te envi|cobraste|acreditamos)/i.test(raw);
+  const skip = /(cuit|iva|factura|ticket|fecha|hora|caja|cajero|tel|direcc|domicilio|ing\.? ?brutos|inicio|consumidor|comprobante|original|^c[oó]d|transferiste|recibiste|enviaste|pagaste|cobraste|transferencia|mercado ?pago|^(a|de|para) )/i;
+  // En capturas de transferencias: "a Juan Pérez" / "de Falfer SRL"
+  const who = lines.map((l) => l.match(/^(?:a|para|de)\s+([a-záéíóúñ][a-záéíóúñ .&'-]{2,})$/i)).find(Boolean);
+  const name = (who ? who[1] : lines.find((l) => (l.match(/[a-záéíóúñ]/gi) || []).length >= 3 && !skip.test(l) && !/\d{3,}/.test(l)) || '')
+    .replace(/[^a-záéíóúñü0-9 &.'-]/gi, '')
+    .trim()
+    .slice(0, 40);
+  const nice = name ? name.charAt(0).toUpperCase() + name.slice(1).toLowerCase() : '';
+  const n = Math.round(amt * 100) / 100;
+  const phrase = !n ? '' : ingreso ? `Cobré ${n}${nice ? ' de ' + nice : ''}` : `Gasté ${n}${nice ? ' en ' + nice : ''}`;
+  return { amt: n, date, phrase };
+}
+
 function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
   const [text, setText] = useState('');
   const [error, setError] = useState(null);
+  // Foto de un ticket / captura: se lee en el mismo celular (Tesseract, gratis)
+  const fileRef = useRef(null);
+  const [ocr, setOcr] = useState(null); // { busy, pct, date, note }
+  const readPhoto = async (file) => {
+    if (!file) return;
+    setError(null);
+    setOcr({ busy: true, pct: 0 });
+    let worker;
+    try {
+      const { createWorker } = await import('tesseract.js');
+      worker = await createWorker('spa', 1, {
+        logger: (m) => {
+          if (m.status === 'recognizing text') setOcr((o) => ({ ...o, busy: true, pct: Math.round((m.progress || 0) * 100) }));
+        },
+      });
+      const { data } = await worker.recognize(file);
+      const r = readReceiptText(data.text);
+      if (!r.amt) {
+        setOcr(null);
+        setError('No pude encontrar el total en la foto. Probá con una foto más derecha y con buena luz, o escribilo vos.');
+        return;
+      }
+      setText(r.phrase);
+      setOcr({ busy: false, date: r.date, note: true });
+    } catch (e) {
+      console.error('OCR error:', e);
+      setOcr(null);
+      setError('No se pudo leer la foto. Revisá la conexión (la primera vez descarga el lector) y probá de nuevo.');
+    } finally {
+      if (worker) worker.terminate().catch(() => {});
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
 
   const send = () => {
     const t = text.trim();
@@ -4099,7 +4210,7 @@ function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
         setError('No encontré un monto en el texto. Probá poniendo el número, ej: "gasté 8500 en el super".');
         return;
       }
-      onResult(g);
+      onResult(ocr?.date ? { ...g, date: ocr.date } : g);
     } catch (e) {
       setError('No se pudo interpretar el mensaje. Probá describirlo distinto.');
     }
@@ -4136,6 +4247,20 @@ function BotModal({ mob, cur, customCats, clients = [], onClose, onResult }) {
         <p style={{ fontSize: 12, color: P.sb, margin: '0 0 12px' }}>
           Contame qué pasó y yo lo clasifico. Ej: <i>"gasté 8500 en el super"</i>, <i>"cobré 60000 de Falfer"</i>, <i>"pagué la luz 15000 con tarjeta"</i>.
         </p>
+        <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => readPhoto(e.target.files?.[0])} />
+        <button
+          type="button"
+          disabled={ocr?.busy}
+          onClick={() => fileRef.current?.click()}
+          style={{ width: '100%', marginBottom: 10, background: P.c2, border: `1px dashed ${P.bd}`, color: P.tx, padding: '11px', borderRadius: 14, cursor: ocr?.busy ? 'default' : 'pointer', fontSize: 13, fontWeight: 600 }}
+        >
+          {ocr?.busy ? `🔎 Leyendo la foto... ${ocr.pct ? ocr.pct + '%' : ''}` : '📷 Sacá o subí una foto del ticket o la transferencia'}
+        </button>
+        {ocr?.note && (
+          <div style={{ fontSize: 11, color: P.sb, margin: '-4px 0 8px' }}>
+            Esto leí de la foto{ocr.date ? ` (fecha ${ocr.date.split('-').reverse().join('/')})` : ''}. Revisalo, corregí lo que haga falta y tocá Clasificar.
+          </div>
+        )}
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}

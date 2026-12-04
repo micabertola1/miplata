@@ -154,6 +154,16 @@ function getCats(type, customCats) {
 const TRIP_CAT = 'Viajes';
 const isTripTx = (t) => !!t.trip || t.cat === TRIP_CAT;
 
+// Mes anterior en formato AAAA-MM
+const prevMk = (k) => {
+  let [y, m] = k.split('-').map(Number);
+  m -= 1;
+  if (m < 1) {
+    m = 12;
+    y -= 1;
+  }
+  return `${y}-${String(m).padStart(2, '0')}`;
+};
 // Mes siguiente en formato AAAA-MM
 const nextMk = (k) => {
   let [y, m] = k.split('-').map(Number);
@@ -723,7 +733,7 @@ function mapParsedRows(headers, rows) {
     }
     valid.push(tx);
   });
-  return { valid, invalid };
+  return { valid, invalid, fileCats: true };
 }
 
 function mapImportRows(text) {
@@ -1580,6 +1590,40 @@ function MainApp({ user, onLogout }) {
     } catch (e) {
       console.error('unregisterRecurring error:', e);
       notify('No pudimos quitar el pago. Probá de nuevo.', 'error');
+    }
+  };
+
+  // "Era del mes pasado": el pago tildado en el mes que se está viendo en
+  // realidad corresponde al mes anterior. Si ese mes no tenía pago, se le
+  // cambia la fecha a ese mes; si ya estaba pagado, solo se destilda este.
+  const moveRecurringToPrev = async (template, mKey = month) => {
+    if (!template?.serieId) return;
+    const insts = activeTx.filter((t) => t.serieId === template.serieId && mk(t.date) === mKey && !t.pending);
+    if (!insts.length) return;
+    const prevK = prevMk(mKey);
+    const prevPaid = activeTx.some((t) => t.serieId === template.serieId && mk(t.date) === prevK && !t.pending);
+    const [py, pm] = prevK.split('-').map(Number);
+    const lastDay = new Date(py, pm, 0).getDate();
+    try {
+      const batch = writeBatch(db);
+      insts.forEach((t, i) => {
+        if (i === 0 && !prevPaid) {
+          const day = Math.min(Number(String(t.date).slice(8, 10)) || 1, lastDay);
+          batch.update(txRefFor(t), { date: `${prevK}-${String(day).padStart(2, '0')}`, pending: false });
+        } else {
+          batch.update(txRefFor(t), { pending: true });
+        }
+      });
+      await batch.commit();
+      notify(
+        prevPaid
+          ? `${MOF[pm - 1]} ya estaba pagado: quitamos el pago de este mes`
+          : `Listo: el pago quedó en ${MOF[pm - 1]} y este mes queda pendiente`,
+        'success'
+      );
+    } catch (e) {
+      console.error('moveRecurringToPrev error:', e);
+      notify('No pudimos mover el pago. Probá de nuevo.', 'error');
     }
   };
 
@@ -2720,6 +2764,7 @@ function MainApp({ user, onLogout }) {
               onEdit: openEdit,
               onRegister: registerRecurring,
               onUnregister: unregisterRecurring,
+              onMovePrev: moveRecurringToPrev,
               onRemoveSerie: removeRecurringSerie,
               onPauseSerie: pauseRecurringSerie,
               onExport: () => exportCSV(true),
@@ -3037,6 +3082,24 @@ function MainApp({ user, onLogout }) {
           userName={user.displayName || user.email}
           initial={importInit}
           existingTx={[...tx, ...allGroupTx]}
+          onNewCats={async (nuevas) => {
+            // Categorías/subcategorías nuevas del archivo: se suman a las de
+            // todos (saveCustomCats las guarda en el usuario y en sus grupos)
+            const cc = JSON.parse(JSON.stringify(mergedCustomCats));
+            nuevas.forEach(({ type, n, s }) => {
+              if (!cc[type]) cc[type] = [];
+              let entry = cc[type].find((c) => c.n === n);
+              if (!entry) {
+                const base = getCats(type, mergedCustomCats).find((c) => c.n === n);
+                entry = { n, i: base?.i || '🏷️', s: [] };
+                cc[type].push(entry);
+              }
+              s.forEach((x) => {
+                if (!(entry.s || []).includes(x)) entry.s = [...(entry.s || []), x];
+              });
+            });
+            await saveCustomCats(cc);
+          }}
           onClose={() => {
             setShowImport(false);
             setImportInit(null);
@@ -3638,7 +3701,7 @@ function CategoryManager({ mob, customCats, onSave, onClose, scopeLabel }) {
 }
 
 /* ── IMPORT MODAL ── */
-function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName, initial, existingTx = [] }) {
+function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customCats, userName, initial, existingTx = [], onNewCats }) {
   const [parsed, setParsed] = useState(null);
   const [rows, setRows] = useState([]);
   const [error, setError] = useState(null);
@@ -3652,13 +3715,21 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
   const [whoMode, setWhoMode] = useState('auto');
   const destGroup = groups.find((g) => g.id === dest);
   const groupMembers = Array.from(new Set([userName, ...((destGroup && destGroup.memberNames) || [])].filter(Boolean)));
-  // "Mica" en el archivo → "Mica Bertola" del grupo (por nombre de pila)
+  // "Mica", "mica b.", "MICAELA", "mica@gmail.com" → "Mica Bertola" del grupo.
+  // Sin acentos ni mayúsculas, por nombre completo, nombre de pila o el
+  // principio del nombre. Si no coincide con nadie del grupo → null (y queda
+  // a nombre de quien sube el archivo).
   const matchMember = (raw) => {
-    const r = String(raw || '').trim().toLowerCase();
+    const norm = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    const r = norm(raw).split('@')[0].replace(/[._-]+/g, ' ').trim();
     if (!r) return null;
-    return groupMembers.find((m) => m.toLowerCase() === r) ||
-      groupMembers.find((m) => m.toLowerCase().split(' ')[0] === r.split(' ')[0]) ||
-      String(raw).trim();
+    const first = (x) => x.split(' ')[0];
+    return (
+      groupMembers.find((m) => norm(m) === r) ||
+      groupMembers.find((m) => first(norm(m)) === first(r)) ||
+      groupMembers.find((m) => first(norm(m)).length >= 3 && first(r).length >= 3 && (first(r).startsWith(first(norm(m))) || first(norm(m)).startsWith(first(r)))) ||
+      null
+    );
   };
   const memberFor = (r) => (whoMode === 'auto' ? matchMember(r.member) || userName : whoMode);
 
@@ -3678,10 +3749,62 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
       const was = !!r._dup;
       return { ...r, _dup: m, _include: m && !was ? false : !m && was ? true : r._include };
     });
+  // Completa categoría y subcategoría de cada fila: el PDF trae cosas como
+  // "Supermercado" (que es subcategoría de Alimentación) y muchas filas vienen
+  // sin subcategoría; se usan las mismas palabras clave que el bot 💸.
+  const fixCats = (r, fileCats) => {
+    const type = r.type || 'gasto';
+    const cats = getCats(type, customCats);
+    const low = (x) => String(x || '').trim().toLowerCase();
+    let cat = String(r.cat || '').trim();
+    let sub = String(r.sub || '').trim();
+    if (cat && !cats.some((c) => c.n === cat)) {
+      const byName = cats.find((c) => low(c.n) === low(cat));
+      const parent = cats.find((c) => (c.s || []).some((x) => low(x) === low(cat)));
+      if (byName) cat = byName.n;
+      // "Supermercado" sin subcategoría → Alimentación › Supermercado. Pero si
+      // el archivo trae su propia subcategoría ("Mascotas › Veterinaria"), es
+      // una categoría nueva aunque el nombre exista como subcategoría en otra
+      else if (parent && (!fileCats || !sub)) {
+        sub = sub || (parent.s || []).find((x) => low(x) === low(cat));
+        cat = parent.n;
+      } else if (!fileCats) cat = '';
+      // En Excel/CSV una categoría que no existe es nueva: se crea al importar
+    }
+    const catObj = cats.find((c) => c.n === cat);
+    if (catObj && sub) {
+      const subOk = (catObj.s || []).find((x) => low(x) === low(sub));
+      if (subOk) sub = subOk;
+      else if (!fileCats) sub = '';
+    }
+    if (fileCats && cat && !catObj) return { ...r, cat, sub };
+    if (!cat || !sub) {
+      const g = guessTransaction(`${type === 'ingreso' ? 'cobré' : type === 'ahorro' ? 'ahorré' : 'gasté'} ${r.desc || ''}`, {
+        categories: { gasto: getCats('gasto', customCats), ingreso: getCats('ingreso', customCats), ahorro: getCats('ahorro', customCats) },
+      });
+      if (g.type === type) {
+        if (!cat) {
+          cat = g.cat;
+          sub = g.sub || '';
+        } else if (g.sub && (g.cat === cat || (cat === 'Compras' && !fileCats))) {
+          // "Compras" es lo que pone el PDF cuando no reconoce el comercio:
+          // si las palabras clave encuentran algo más preciso, gana eso
+          cat = g.cat;
+          sub = g.sub;
+        }
+      }
+    }
+    if (!cat) cat = type === 'gasto' && cats.some((c) => c.n === 'Compras') ? 'Compras' : cats[0]?.n || '';
+    const okSub = (cats.find((c) => c.n === cat)?.s || []).includes(sub);
+    return { ...r, cat, sub: okSub || (fileCats && sub) ? sub : '' };
+  };
   const loadParsed = (res) => {
     setParsed(res);
+    // Si el archivo dice quién pagó cada movimiento, se usa eso; si no, todo
+    // queda a nombre de quien lo está subiendo
+    setWhoMode('auto');
     setRows(
-      withDups((res.valid || []).map((t, i) => ({ ...t, _id: i, _include: true })), dest)
+      withDups((res.valid || []).map((t, i) => ({ ...fixCats(t, res.fileCats), _id: i, _include: true })), dest)
     );
   };
   // Si cambia el espacio de destino, se vuelven a buscar los repetidos
@@ -3791,10 +3914,28 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
 
   const includedRows = rows.filter((r) => r._include);
 
+  // Categorías y subcategorías del archivo que todavía no existen: se crean
+  // al importar y se comparten con todo el grupo
+  const newCatsOf = (list) => {
+    const out = {};
+    list.forEach((r) => {
+      const type = r.type || 'gasto';
+      if (!r.cat) return;
+      const c = getCats(type, customCats).find((x) => x.n === r.cat);
+      if (c && (!r.sub || (c.s || []).includes(r.sub))) return;
+      const k = type + '|' + r.cat;
+      if (!out[k]) out[k] = { type, n: r.cat, s: [] };
+      if (r.sub && !out[k].s.includes(r.sub)) out[k].s.push(r.sub);
+    });
+    return Object.values(out);
+  };
+
   const confirm = async () => {
     if (!includedRows.length) return;
     setBusy(true);
     try {
+      const nuevas = newCatsOf(includedRows);
+      if (nuevas.length && onNewCats) await onNewCats(nuevas);
       const result = await onImport(
         includedRows.map(({ _id, _include, _dup, ...t }) =>
           ({ ...(destGroup ? { ...t, member: memberFor(t) } : t), ...(_dup ? { dupOk: true } : {}) })
@@ -3961,7 +4102,7 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                   ¿De quién son estos movimientos?
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  {[{ id: 'auto', name: '🔎 Detectar' }].concat(groupMembers.map((m) => ({ id: m, name: '👤 ' + m }))).map((o) => (
+                  {[{ id: 'auto', name: '🔎 Detectar' }].concat(groupMembers.map((m) => ({ id: m, name: '👤 ' + m + (m === userName ? ' (vos)' : '') }))).map((o) => (
                     <button
                       key={o.id}
                       onClick={() => setWhoMode(o.id)}
@@ -3973,7 +4114,9 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                 </div>
                 {whoMode === 'auto' && (
                   <div style={{ fontSize: 10, color: P.sb, marginTop: 4 }}>
-                    Usa la columna "quién pagó" del archivo; si no la tiene, se asignan a {userName}.
+                    {rows.some((r) => r.member)
+                      ? `Usa la columna "quién pagó" del archivo; las filas sin nombre (o con alguien que no es del grupo) quedan a nombre de ${String(userName).split(' ')[0]}.`
+                      : `El archivo no dice quién pagó: quedan a nombre de ${String(userName).split(' ')[0]}, que lo está subiendo.`}
                     {rows.length > 0 && (() => {
                       const c = {};
                       rows.filter((r) => r._include).forEach((r) => { const w = memberFor(r); c[w] = (c[w] || 0) + 1; });
@@ -4067,7 +4210,7 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                             style={{ background: P.c2, border: `1px solid ${P.bd}`, borderRadius: 6, color: P.tx, fontSize: 12, padding: '4px 4px', flex: 1, minWidth: 0, colorScheme: P.bg === P_DARK.bg ? 'dark' : 'light' }}
                           >
                             {!catOptions.some((c) => c.n === t.cat) && (
-                              <option value="" style={{ background: P.cd, color: P.tx }}>{t.cat ? `${t.cat} (?)` : 'Categoría'}</option>
+                              <option value="" style={{ background: P.cd, color: P.tx }}>{t.cat ? `🏷️ ${t.cat} (nueva)` : 'Categoría'}</option>
                             )}
                             {catOptions.map((c) => (
                               <option key={c.n} value={c.n} style={{ background: P.cd, color: P.tx }}>{c.i} {c.n}</option>
@@ -4080,7 +4223,7 @@ function ImportModal({ mob, onImport, onClose, groups = [], defaultDest, customC
                           >
                             <option value="" style={{ background: P.cd, color: P.tx }}>Subcategoría</option>
                             {t.sub && !((catOptions.find((c) => c.n === t.cat)?.s) || []).includes(t.sub) && (
-                              <option value={t.sub} style={{ background: P.cd, color: P.tx }}>{t.sub} (?)</option>
+                              <option value={t.sub} style={{ background: P.cd, color: P.tx }}>{t.sub} (nueva)</option>
                             )}
                             {((catOptions.find((c) => c.n === t.cat)?.s) || []).map((s2) => (
                               <option key={s2} value={s2} style={{ background: P.cd, color: P.tx }}>{s2}</option>
@@ -5377,7 +5520,7 @@ function MovimientosTab({ mob, mesProps, diariosProps }) {
 }
 
 function MesTab({
-  mob, cur, activeTx, totIn, month, onAdd, onEdit, onRegister, onUnregister, onRemoveSerie, onPauseSerie, onExport, cards = [], onGoFilter,
+  mob, cur, activeTx, totIn, month, onAdd, onEdit, onRegister, onUnregister, onMovePrev, onRemoveSerie, onPauseSerie, onExport, cards = [], onGoFilter,
 }) {
   const [usdRates, setUsdRates] = useState(null);
   const [pagoView, setPagoView] = useState(null);
@@ -5417,6 +5560,12 @@ function MesTab({
   const suscripciones = recListAll.filter((t) => isSusc(t));
   const doneThisMonth = (serieId) =>
     activeTx.some((t) => t.serieId === serieId && mk(t.date) === month && !t.pending);
+  // Fecha del pago tildado en el mes visto (para mostrar "Pagado el 01/12")
+  const paidDateThisMonth = (serieId) => {
+    const p = activeTx.find((t) => t.serieId === serieId && mk(t.date) === month && !t.pending);
+    return p ? String(p.date).slice(0, 10) : '';
+  };
+  const prevMonthName = MOF[Number(prevMk(month).slice(5, 7)) - 1];
   // Meses anteriores al visto que quedaron sin pagar (se pagan desde el Dashboard)
   const unpaidBySerie = {};
   serviceDues(activeTx).forEach((d) => (unpaidBySerie[d.tpl.serieId] = d.unpaid.filter((k) => k < month)));
@@ -5664,7 +5813,10 @@ function MesTab({
               const dueInfo = (() => {
                 if (!due) return null;
                 const fecha = `${due}/${monthNum}`;
-                if (done) return { text: '✓ Pagado', color: P.gn, bg: P.gb };
+                if (done) {
+                  const pd = paidDateThisMonth(t.serieId);
+                  return { text: pd ? `✓ Pagado el ${pd.slice(8, 10)}/${pd.slice(5, 7)}` : '✓ Pagado', color: P.gn, bg: P.gb };
+                }
                 const diff = due - todayD;
                 if (diff < 0) return { text: `⚠️ Venció ${fecha}`, color: P.rd, bg: P.rb };
                 if (diff === 0) return { text: '📅 Vence hoy', color: P.rd, bg: P.rb };
@@ -5704,6 +5856,17 @@ function MesTab({
                       <span style={{ fontWeight: 500, color: done ? P.sb : P.tx }}>{fmtS(t.amt, t.cur)}</span>
                       {!t.paused && dueInfo && <span style={{ color: dueInfo.color, fontWeight: 600, fontSize: 10, background: dueInfo.bg, borderRadius: 6, padding: '2px 7px' }}>{dueInfo.text}</span>}
                     </div>
+                    {done && !t.paused && onMovePrev && (
+                      <span
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (window.confirm(`¿Este pago de "${t.desc || t.sub || t.cat}" era de ${prevMonthName}? Lo pasamos a ${prevMonthName} y este mes queda pendiente.`)) onMovePrev(t);
+                        }}
+                        style={{ display: 'inline-block', fontSize: 10, fontWeight: 600, color: P.ac, marginTop: 4, cursor: 'pointer', textDecoration: 'underline' }}
+                      >
+                        Era de {prevMonthName}
+                      </span>
+                    )}
                     {(unpaidBySerie[t.serieId] || []).length > 0 && (
                       <div style={{ fontSize: 10, fontWeight: 600, color: P.rd, marginTop: 3 }}>
                         ⚠️ Sin pagar: {unpaidBySerie[t.serieId].map((k) => mkLabel(k)).join(', ')}
@@ -5779,6 +5942,8 @@ function HomeTab({
 }) {
   // Vencimientos de servicios: meses impagos + lo que falta pagar este mes
   const [showAllDues, setShowAllDues] = useState(false);
+  // Fila del mes en curso cuyo "Pagado" está preguntando de qué mes es
+  const [askMonth, setAskMonth] = useState(null);
   const dueRows = useMemo(() => {
     const today = td();
     const todayKey = mk(today);
@@ -5787,7 +5952,11 @@ function HomeTab({
     serviceDues(activeTx, today).forEach(({ tpl, due, unpaid, paidNow }) => {
       unpaid.forEach((k) => rows.push({ tpl, k, due, overdue: true, sort: `${k}-${String(due).padStart(2, '0')}` }));
       if (!paidNow && due >= todayDay) {
-        rows.push({ tpl, k: todayKey, due, overdue: false, days: due - todayDay, sort: `${todayKey}-${String(due).padStart(2, '0')}` });
+        // ¿El mes anterior quedó sin pago? Entonces "Pagado" pregunta de qué mes es
+        const pk = prevMk(todayKey);
+        const prevOpen = !activeTx.some((t) => t.serieId === tpl.serieId && mk(t.date) === pk && !t.pending) &&
+          !(tpl.skipMonths || []).includes(pk) && activeTx.some((t) => t.serieId === tpl.serieId && mk(t.date) <= pk);
+        rows.push({ tpl, k: todayKey, due, overdue: false, prevOpen, days: due - todayDay, sort: `${todayKey}-${String(due).padStart(2, '0')}` });
       }
     });
     return rows.sort((a, b) => (a.overdue === b.overdue ? a.sort.localeCompare(b.sort) : a.overdue ? -1 : 1));
@@ -6187,10 +6356,24 @@ function HomeTab({
                       No correspondía
                     </button>
                   )}
-                  {onRegister && (
+                  {onRegister && askMonth === r.tpl.serieId + r.k ? (
+                    <div style={{ display: 'flex', gap: 4, flexShrink: 0, alignItems: 'center' }}>
+                      <span style={{ fontSize: 10, color: P.sb }}>¿De qué mes?</span>
+                      {[prevMk(r.k), r.k].map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => { setAskMonth(null); onRegister(r.tpl, k); }}
+                          style={{ background: P.gn, border: 'none', color: '#fff', borderRadius: 9, padding: '6px 8px', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}
+                        >
+                          {mkLabel(k)}
+                        </button>
+                      ))}
+                    </div>
+                  ) : onRegister && (
                     <button
                       type="button"
-                      onClick={() => onRegister(r.tpl, r.k)}
+                      onClick={() => (!r.overdue && r.prevOpen ? setAskMonth(r.tpl.serieId + r.k) : onRegister(r.tpl, r.k))}
                       title={`Marcar ${mkLabel(r.k)} como pagado`}
                       style={{ background: r.overdue ? P.rd : P.gn, border: 'none', color: '#fff', borderRadius: 9, padding: '6px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
                     >
